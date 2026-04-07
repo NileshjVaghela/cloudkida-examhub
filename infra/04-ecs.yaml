@@ -1,0 +1,304 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'MCQ Exam App - Layer 4: ECS Cluster, Tasks, Services'
+
+# ============================================================
+# Layer 4: ECS Fargate Cluster (FARGATE_SPOT), IAM Roles,
+#           Task Definitions, Services (DesiredCount=0 initially)
+# Dependencies: Layer 1-3 (Subnets, SGs, Secrets, ECR, ALB, DB)
+# Exports: Cluster Name, Service Names, IAM Role ARNs
+# Note: Services start at 0. Pipeline deploy or manual scale-up
+#       sets DesiredCount=1 after first image push.
+# ============================================================
+
+Parameters:
+  Environment:
+    Type: String
+    Default: development
+    AllowedValues: [development, staging, production]
+    Description: Environment name
+
+Resources:
+  ECSCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub ${Environment}-mcq-cluster
+      CapacityProviders: [FARGATE, FARGATE_SPOT]
+      DefaultCapacityProviderStrategy:
+        - CapacityProvider: FARGATE_SPOT
+          Weight: 4
+        - CapacityProvider: FARGATE
+          Weight: 1
+          Base: 1
+      ClusterSettings:
+        - Name: containerInsights
+          Value: enabled
+
+  ECSTaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Environment}-mcq-ecs-exec-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: SecretsAndLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !ImportValue
+                    Fn::Sub: ${Environment}-mcq-db-secret-arn
+                  - !ImportValue
+                    Fn::Sub: ${Environment}-mcq-openai-secret-arn
+
+  ECSTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Environment}-mcq-ecs-task-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AppPermissions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - cognito-idp:AdminGetUser
+                  - cognito-idp:AdminAddUserToGroup
+                  - cognito-idp:AdminListGroupsForUser
+                Resource: !ImportValue
+                  Fn::Sub: ${Environment}-mcq-cognito-pool-arn
+              - Effect: Allow
+                Action:
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: '*'
+
+  BackendTaskDef:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${Environment}-mcq-backend
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      Cpu: 256
+      Memory: 512
+      ExecutionRoleArn: !GetAtt ECSTaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt ECSTaskRole.Arn
+      ContainerDefinitions:
+        - Name: backend
+          Image: !Sub
+            - "${RepoUri}:latest"
+            - RepoUri: !ImportValue
+                Fn::Sub: ${Environment}-mcq-backend-repo-uri
+          Essential: true
+          PortMappings:
+            - ContainerPort: 5000
+              Protocol: tcp
+          Secrets:
+            - Name: DB_PASSWORD
+              ValueFrom: !Sub
+                - "${SecretArn}:password::"
+                - SecretArn: !ImportValue
+                    Fn::Sub: ${Environment}-mcq-db-secret-arn
+            - Name: OPENAI_API_KEY
+              ValueFrom: !Sub
+                - "${SecretArn}:apikey::"
+                - SecretArn: !ImportValue
+                    Fn::Sub: ${Environment}-mcq-openai-secret-arn
+          Environment:
+            - Name: NODE_ENV
+              Value: !Ref Environment
+            - Name: PORT
+              Value: '5000'
+            - Name: DB_HOST
+              Value: !ImportValue
+                Fn::Sub: ${Environment}-mcq-db-endpoint
+            - Name: DB_PORT
+              Value: '3306'
+            - Name: DB_USER
+              Value: mcq_user
+            - Name: DB_NAME
+              Value: mcq_exam_db
+            - Name: COGNITO_USER_POOL_ID
+              Value: !ImportValue
+                Fn::Sub: ${Environment}-mcq-cognito-pool-id
+            - Name: COGNITO_CLIENT_ID
+              Value: !ImportValue
+                Fn::Sub: ${Environment}-mcq-cognito-client-id
+            - Name: COGNITO_REGION
+              Value: !Ref AWS::Region
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: CORS_ORIGIN
+              Value: !Sub
+                - "http://${ALBDns}"
+                - ALBDns: !ImportValue
+                    Fn::Sub: ${Environment}-mcq-alb-dns
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !ImportValue
+                Fn::Sub: ${Environment}-mcq-backend-log-group
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: ecs
+          HealthCheck:
+            Command: ['CMD-SHELL', 'node -e "require(\"http\").get(\"http://localhost:5000/health\",(r)=>{process.exit(r.statusCode===200?0:1)})"']
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 60
+
+  FrontendTaskDef:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${Environment}-mcq-frontend
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      Cpu: 256
+      Memory: 512
+      ExecutionRoleArn: !GetAtt ECSTaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt ECSTaskRole.Arn
+      ContainerDefinitions:
+        - Name: frontend
+          Image: !Sub
+            - "${RepoUri}:latest"
+            - RepoUri: !ImportValue
+                Fn::Sub: ${Environment}-mcq-frontend-repo-uri
+          Essential: true
+          PortMappings:
+            - ContainerPort: 3000
+              Protocol: tcp
+          Environment:
+            - Name: NEXT_PUBLIC_API_URL
+              Value: !Sub
+                - "http://${ALBDns}/api/v1"
+                - ALBDns: !ImportValue
+                    Fn::Sub: ${Environment}-mcq-alb-dns
+            - Name: NEXT_PUBLIC_COGNITO_USER_POOL_ID
+              Value: !ImportValue
+                Fn::Sub: ${Environment}-mcq-cognito-pool-id
+            - Name: NEXT_PUBLIC_COGNITO_CLIENT_ID
+              Value: !ImportValue
+                Fn::Sub: ${Environment}-mcq-cognito-client-id
+            - Name: NEXT_PUBLIC_COGNITO_REGION
+              Value: !Ref AWS::Region
+            - Name: NODE_ENV
+              Value: !Ref Environment
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !ImportValue
+                Fn::Sub: ${Environment}-mcq-frontend-log-group
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: ecs
+
+  BackendService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub ${Environment}-mcq-backend-svc
+      Cluster: !Ref ECSCluster
+      TaskDefinition: !Ref BackendTaskDef
+      DesiredCount: 0
+      EnableExecuteCommand: true
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          SecurityGroups:
+            - !ImportValue
+              Fn::Sub: ${Environment}-mcq-ecs-sg
+          Subnets:
+            - !ImportValue
+              Fn::Sub: ${Environment}-mcq-private-subnet-1
+            - !ImportValue
+              Fn::Sub: ${Environment}-mcq-private-subnet-2
+      LoadBalancers:
+        - ContainerName: backend
+          ContainerPort: 5000
+          TargetGroupArn: !ImportValue
+            Fn::Sub: ${Environment}-mcq-backend-tg-arn
+      HealthCheckGracePeriodSeconds: 120
+
+  FrontendService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub ${Environment}-mcq-frontend-svc
+      Cluster: !Ref ECSCluster
+      TaskDefinition: !Ref FrontendTaskDef
+      DesiredCount: 0
+      EnableExecuteCommand: true
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          SecurityGroups:
+            - !ImportValue
+              Fn::Sub: ${Environment}-mcq-ecs-sg
+          Subnets:
+            - !ImportValue
+              Fn::Sub: ${Environment}-mcq-private-subnet-1
+            - !ImportValue
+              Fn::Sub: ${Environment}-mcq-private-subnet-2
+      LoadBalancers:
+        - ContainerName: frontend
+          ContainerPort: 3000
+          TargetGroupArn: !ImportValue
+            Fn::Sub: ${Environment}-mcq-frontend-tg-arn
+      HealthCheckGracePeriodSeconds: 120
+
+Outputs:
+  ECSClusterName:
+    Value: !Ref ECSCluster
+    Export:
+      Name: !Sub ${Environment}-mcq-ecs-cluster
+  BackendServiceName:
+    Value: !GetAtt BackendService.Name
+    Export:
+      Name: !Sub ${Environment}-mcq-backend-svc-name
+  FrontendServiceName:
+    Value: !GetAtt FrontendService.Name
+    Export:
+      Name: !Sub ${Environment}-mcq-frontend-svc-name
+  ECSTaskExecutionRoleArn:
+    Value: !GetAtt ECSTaskExecutionRole.Arn
+    Export:
+      Name: !Sub ${Environment}-mcq-ecs-exec-role-arn
+  ECSTaskRoleArn:
+    Value: !GetAtt ECSTaskRole.Arn
+    Export:
+      Name: !Sub ${Environment}-mcq-ecs-task-role-arn

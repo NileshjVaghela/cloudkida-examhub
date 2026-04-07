@@ -1,0 +1,35 @@
+version: 0.2
+
+phases:
+  pre_build:
+    commands:
+      - echo Logging in to Amazon ECR...
+      - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com
+      - COMMIT_HASH=$(echo $CODEBUILD_RESOLVED_SOURCE_VERSION | cut -c 1-7)
+      - IMAGE_TAG=${COMMIT_HASH:-latest}
+  build:
+    commands:
+      - echo Building backend image...
+      - docker build -t $BACKEND_REPO_URI:$IMAGE_TAG -f backend/Dockerfile backend/
+      - echo Building frontend image...
+      - >-
+        docker build -t $FRONTEND_REPO_URI:$IMAGE_TAG
+        --build-arg NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
+        --build-arg NEXT_PUBLIC_COGNITO_USER_POOL_ID=$NEXT_PUBLIC_COGNITO_USER_POOL_ID
+        --build-arg NEXT_PUBLIC_COGNITO_CLIENT_ID=$NEXT_PUBLIC_COGNITO_CLIENT_ID
+        --build-arg NEXT_PUBLIC_COGNITO_REGION=$NEXT_PUBLIC_COGNITO_REGION
+        --build-arg NEXT_PUBLIC_RECAPTCHA_SITE_KEY=$NEXT_PUBLIC_RECAPTCHA_SITE_KEY
+        --build-arg NEXT_PUBLIC_CAPTCHA_API_URL=$NEXT_PUBLIC_CAPTCHA_API_URL
+        -f frontend/Dockerfile frontend/
+  post_build:
+    commands:
+      - echo Pushing images...
+      - docker push $BACKEND_REPO_URI:$IMAGE_TAG
+      - docker push $FRONTEND_REPO_URI:$IMAGE_TAG
+      - printf '[{"name":"backend","imageUri":"%s"}]' $BACKEND_REPO_URI:$IMAGE_TAG > backend-imagedefinitions.json
+      - printf '[{"name":"frontend","imageUri":"%s"}]' $FRONTEND_REPO_URI:$IMAGE_TAG > frontend-imagedefinitions.json
+
+artifacts:
+  files:
+    - backend-imagedefinitions.json
+    - frontend-imagedefinitions.json

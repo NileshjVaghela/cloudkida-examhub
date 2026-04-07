@@ -1,0 +1,227 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'MCQ Exam App - Layer 2: Security, Auth, Registry, Secrets'
+
+# ============================================================
+# Layer 2: Security Groups, Cognito User Pool, ECR Repos,
+#           Secrets Manager, CloudWatch Log Groups
+# Dependencies: Layer 1 (VPC ID)
+# Exports: SG IDs, Cognito IDs, Secret ARNs, ECR URIs, Log Groups
+# ============================================================
+
+Parameters:
+  Environment:
+    Type: String
+    Default: development
+    AllowedValues: [development, staging, production]
+    Description: Environment name
+  DBPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+  OpenAIAPIKey:
+    Type: String
+    NoEcho: true
+    Default: ''
+
+Resources:
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB - HTTP inbound
+      VpcId: !ImportValue
+        Fn::Sub: ${Environment}-mcq-vpc-id
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+
+  ECSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ECS - from ALB only
+      VpcId: !ImportValue
+        Fn::Sub: ${Environment}-mcq-vpc-id
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3000
+          ToPort: 3000
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 5000
+          ToPort: 5000
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+
+  RDSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: RDS - from ECS only
+      VpcId: !ImportValue
+        Fn::Sub: ${Environment}-mcq-vpc-id
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref ECSSecurityGroup
+
+  CognitoUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub ${Environment}-mcq-user-pool
+      AutoVerifiedAttributes: [email]
+      UsernameAttributes: [email]
+      Schema:
+        - Name: email
+          Required: true
+          Mutable: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          RequireUppercase: true
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false
+
+  CognitoUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub ${Environment}-mcq-app-client
+      UserPoolId: !Ref CognitoUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 1
+      IdTokenValidity: 1
+      RefreshTokenValidity: 7
+      TokenValidityUnits:
+        AccessToken: hours
+        IdToken: hours
+        RefreshToken: days
+
+  CognitoAdminGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: admin
+      UserPoolId: !Ref CognitoUserPool
+
+  CognitoUserGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: user
+      UserPoolId: !Ref CognitoUserPool
+
+  DBSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${Environment}/mcq/db-password
+      SecretString: !Sub '{"username":"mcq_user","password":"${DBPassword}"}'
+
+  OpenAISecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${Environment}/mcq/openai-key
+      SecretString: !Sub '{"apikey":"${OpenAIAPIKey}"}'
+
+  BackendRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub ${Environment}-mcq-backend
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"selection":{"tagStatus":"untagged","countType":"sinceImagePushed","countUnit":"days","countNumber":7},"action":{"type":"expire"}}]}'
+
+  FrontendRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub ${Environment}-mcq-frontend
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"selection":{"tagStatus":"untagged","countType":"sinceImagePushed","countUnit":"days","countNumber":7},"action":{"type":"expire"}}]}'
+
+  BackendLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/${Environment}-mcq-backend
+      RetentionInDays: 14
+
+  FrontendLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/${Environment}-mcq-frontend
+      RetentionInDays: 14
+
+Outputs:
+  ALBSecurityGroupId:
+    Value: !Ref ALBSecurityGroup
+    Export:
+      Name: !Sub ${Environment}-mcq-alb-sg
+  ECSSecurityGroupId:
+    Value: !Ref ECSSecurityGroup
+    Export:
+      Name: !Sub ${Environment}-mcq-ecs-sg
+  RDSSecurityGroupId:
+    Value: !Ref RDSSecurityGroup
+    Export:
+      Name: !Sub ${Environment}-mcq-rds-sg
+  CognitoUserPoolId:
+    Value: !Ref CognitoUserPool
+    Export:
+      Name: !Sub ${Environment}-mcq-cognito-pool-id
+  CognitoUserPoolArn:
+    Value: !GetAtt CognitoUserPool.Arn
+    Export:
+      Name: !Sub ${Environment}-mcq-cognito-pool-arn
+  CognitoClientId:
+    Value: !Ref CognitoUserPoolClient
+    Export:
+      Name: !Sub ${Environment}-mcq-cognito-client-id
+  DBSecretArn:
+    Value: !Ref DBSecret
+    Export:
+      Name: !Sub ${Environment}-mcq-db-secret-arn
+  OpenAISecretArn:
+    Value: !Ref OpenAISecret
+    Export:
+      Name: !Sub ${Environment}-mcq-openai-secret-arn
+  BackendRepoUri:
+    Value: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${BackendRepo}
+    Export:
+      Name: !Sub ${Environment}-mcq-backend-repo-uri
+  BackendRepoArn:
+    Value: !GetAtt BackendRepo.Arn
+    Export:
+      Name: !Sub ${Environment}-mcq-backend-repo-arn
+  FrontendRepoUri:
+    Value: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${FrontendRepo}
+    Export:
+      Name: !Sub ${Environment}-mcq-frontend-repo-uri
+  FrontendRepoArn:
+    Value: !GetAtt FrontendRepo.Arn
+    Export:
+      Name: !Sub ${Environment}-mcq-frontend-repo-arn
+  BackendLogGroupName:
+    Value: !Ref BackendLogGroup
+    Export:
+      Name: !Sub ${Environment}-mcq-backend-log-group
+  BackendLogGroupArn:
+    Value: !GetAtt BackendLogGroup.Arn
+    Export:
+      Name: !Sub ${Environment}-mcq-backend-log-group-arn
+  FrontendLogGroupName:
+    Value: !Ref FrontendLogGroup
+    Export:
+      Name: !Sub ${Environment}-mcq-frontend-log-group
+  FrontendLogGroupArn:
+    Value: !GetAtt FrontendLogGroup.Arn
+    Export:
+      Name: !Sub ${Environment}-mcq-frontend-log-group-arn

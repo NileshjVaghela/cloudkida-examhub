@@ -1,0 +1,146 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'MCQ Exam App - Layer 3: Database and Load Balancer'
+
+# ============================================================
+# Layer 3: RDS MySQL (db.t3.micro), ALB, Target Groups, Listener
+# Dependencies: Layer 1 (Subnets), Layer 2 (Security Groups)
+# Exports: ALB DNS, Target Group ARNs, DB Endpoint
+# ============================================================
+
+Parameters:
+  Environment:
+    Type: String
+    Default: development
+    AllowedValues: [development, staging, production]
+    Description: Environment name
+  DBPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+
+Resources:
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: MCQ DB private subnets
+      SubnetIds:
+        - !ImportValue
+          Fn::Sub: ${Environment}-mcq-private-subnet-1
+        - !ImportValue
+          Fn::Sub: ${Environment}-mcq-private-subnet-2
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: !Sub ${Environment}-mcq-db
+      DBInstanceClass: db.t3.micro
+      Engine: mysql
+      EngineVersion: '8.0'
+      AllocatedStorage: 20
+      StorageType: gp2
+      DBName: mcq_exam_db
+      MasterUsername: mcq_user
+      MasterUserPassword: !Ref DBPassword
+      VPCSecurityGroups:
+        - !ImportValue
+          Fn::Sub: ${Environment}-mcq-rds-sg
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      BackupRetentionPeriod: 1
+      MultiAZ: false
+      PubliclyAccessible: false
+      StorageEncrypted: true
+      CopyTagsToSnapshot: true
+
+  ALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub ${Environment}-mcq-alb
+      Scheme: internet-facing
+      Type: application
+      Subnets:
+        - !ImportValue
+          Fn::Sub: ${Environment}-mcq-public-subnet-1
+        - !ImportValue
+          Fn::Sub: ${Environment}-mcq-public-subnet-2
+      SecurityGroups:
+        - !ImportValue
+          Fn::Sub: ${Environment}-mcq-alb-sg
+      LoadBalancerAttributes:
+        - Key: idle_timeout.timeout_seconds
+          Value: '60'
+        - Key: routing.http.drop_invalid_header_fields.enabled
+          Value: 'true'
+
+  FrontendTG:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub ${Environment}-mcq-fe-tg
+      Port: 3000
+      Protocol: HTTP
+      VpcId: !ImportValue
+        Fn::Sub: ${Environment}-mcq-vpc-id
+      TargetType: ip
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: '30'
+
+  BackendTG:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub ${Environment}-mcq-be-tg
+      Port: 5000
+      Protocol: HTTP
+      VpcId: !ImportValue
+        Fn::Sub: ${Environment}-mcq-vpc-id
+      TargetType: ip
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: '30'
+
+  ALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref FrontendTG
+      LoadBalancerArn: !Ref ALB
+      Port: 80
+      Protocol: HTTP
+
+  BackendListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref BackendTG
+      Conditions:
+        - Field: path-pattern
+          Values: ['/api/*', '/health']
+      ListenerArn: !Ref ALBListener
+      Priority: 100
+
+Outputs:
+  ALBDnsName:
+    Value: !GetAtt ALB.DNSName
+    Export:
+      Name: !Sub ${Environment}-mcq-alb-dns
+  BackendTGArn:
+    Value: !Ref BackendTG
+    Export:
+      Name: !Sub ${Environment}-mcq-backend-tg-arn
+  FrontendTGArn:
+    Value: !Ref FrontendTG
+    Export:
+      Name: !Sub ${Environment}-mcq-frontend-tg-arn
+  DatabaseEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+    Export:
+      Name: !Sub ${Environment}-mcq-db-endpoint

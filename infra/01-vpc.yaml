@@ -1,0 +1,326 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'MCQ Exam App - Layer 1: VPC and Networking (Graviton NAT Instance)'
+
+# ============================================================
+# Layer 1: VPC, Subnets (2 public + 2 private), IGW, NAT Instance, Routes
+# Dependencies: None
+# Exports: VPC ID, Subnet IDs (used by all subsequent layers)
+# Cost: t4g.nano ~$3/mo vs NAT Gateway ~$33/mo
+# ============================================================
+
+Parameters:
+  Environment:
+    Type: String
+    Default: development
+    AllowedValues: [development, staging, production]
+    Description: Environment name
+  NATInstanceType:
+    Type: String
+    Default: t4g.micro
+    AllowedValues: [t4g.micro, t4g.small, t3a.micro]
+    Description: Graviton NAT instance (t4g.micro is free-tier eligible)
+
+Mappings:
+  RegionAMI:
+    us-east-1:
+      AMI: ami-0707a92c7baf6ccec
+
+Resources:
+  # -------------------- VPC --------------------
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-mcq-vpc
+        - Key: Environment
+          Value: !Ref Environment
+
+  # -------------------- Public Subnets --------------------
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 10.0.1.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-mcq-public-1
+        - Key: Environment
+          Value: !Ref Environment
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: 10.0.2.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-mcq-public-2
+        - Key: Environment
+          Value: !Ref Environment
+
+  # -------------------- Private Subnets --------------------
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 10.0.3.0/24
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-mcq-private-1
+        - Key: Environment
+          Value: !Ref Environment
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: 10.0.4.0/24
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-mcq-private-2
+        - Key: Environment
+          Value: !Ref Environment
+
+  # -------------------- Internet Gateway --------------------
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-mcq-igw
+        - Key: Environment
+          Value: !Ref Environment
+
+  IGWAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      InternetGatewayId: !Ref InternetGateway
+      VpcId: !Ref VPC
+
+  # -------------------- NAT Instance (Graviton) --------------------
+  NATSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: NAT Instance - allow traffic from private subnets
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: -1
+          CidrIp: 10.0.3.0/24
+          Description: Private Subnet 1
+        - IpProtocol: -1
+          CidrIp: 10.0.4.0/24
+          Description: Private Subnet 2
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-mcq-nat-sg
+        - Key: Environment
+          Value: !Ref Environment
+
+  NATInstance:
+    Type: AWS::EC2::Instance
+    DependsOn: IGWAttachment
+    Metadata:
+      Version: 2
+    Properties:
+      InstanceType: !Ref NATInstanceType
+      ImageId: !FindInMap [RegionAMI, !Ref 'AWS::Region', AMI]
+      SubnetId: !Ref PublicSubnet1
+      SecurityGroupIds:
+        - !Ref NATSecurityGroup
+      SourceDestCheck: false
+      CreditSpecification:
+        CPUCredits: standard
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -e
+          # Enable IP forwarding
+          echo "net.ipv4.ip_forward = 1" >> /etc/sysctl.conf
+          sysctl -p
+          # Auto-detect primary network interface
+          IFACE=$(ip -o -4 route show to default | awk '{print $5}')
+          # Configure iptables NAT
+          yum install -y iptables-services
+          systemctl enable iptables
+          systemctl start iptables
+          /sbin/iptables -t nat -A POSTROUTING -o $IFACE -s 10.0.0.0/16 -j MASQUERADE
+          /sbin/iptables -A FORWARD -i $IFACE -o $IFACE -m state --state RELATED,ESTABLISHED -j ACCEPT
+          /sbin/iptables -A FORWARD -i $IFACE -o $IFACE -j ACCEPT
+          service iptables save
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-mcq-nat-instance
+        - Key: Environment
+          Value: !Ref Environment
+
+  # -------------------- Public Route Table --------------------
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-mcq-public-rt
+        - Key: Environment
+          Value: !Ref Environment
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IGWAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RTA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnet1
+
+  PublicSubnet2RTA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnet2
+
+  # -------------------- Private Route Table --------------------
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-mcq-private-rt
+        - Key: Environment
+          Value: !Ref Environment
+
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      InstanceId: !Ref NATInstance
+
+  PrivateSubnet1RTA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnet1
+
+  PrivateSubnet2RTA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnet2
+
+  # -------------------- VPC Endpoints (Fargate private subnet access) --------------------
+  VPCEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: VPC Endpoints - HTTPS from private subnets
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 10.0.3.0/24
+          Description: Private Subnet 1
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 10.0.4.0/24
+          Description: Private Subnet 2
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-mcq-vpce-sg
+        - Key: Environment
+          Value: !Ref Environment
+
+  ECRApiEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      VpcEndpointType: Interface
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ecr.api
+      SubnetIds: [!Ref PrivateSubnet1, !Ref PrivateSubnet2]
+      SecurityGroupIds: [!Ref VPCEndpointSecurityGroup]
+      PrivateDnsEnabled: true
+
+  ECRDkrEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      VpcEndpointType: Interface
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ecr.dkr
+      SubnetIds: [!Ref PrivateSubnet1, !Ref PrivateSubnet2]
+      SecurityGroupIds: [!Ref VPCEndpointSecurityGroup]
+      PrivateDnsEnabled: true
+
+  SecretsManagerEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      VpcEndpointType: Interface
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.secretsmanager
+      SubnetIds: [!Ref PrivateSubnet1, !Ref PrivateSubnet2]
+      SecurityGroupIds: [!Ref VPCEndpointSecurityGroup]
+      PrivateDnsEnabled: true
+
+  CloudWatchLogsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      VpcEndpointType: Interface
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.logs
+      SubnetIds: [!Ref PrivateSubnet1, !Ref PrivateSubnet2]
+      SecurityGroupIds: [!Ref VPCEndpointSecurityGroup]
+      PrivateDnsEnabled: true
+
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      VpcEndpointType: Gateway
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      RouteTableIds: [!Ref PrivateRouteTable]
+
+Outputs:
+  VPCId:
+    Description: VPC ID
+    Value: !Ref VPC
+    Export:
+      Name: !Sub ${Environment}-mcq-vpc-id
+  PublicSubnet1Id:
+    Description: Public Subnet 1 ID (AZ-a)
+    Value: !Ref PublicSubnet1
+    Export:
+      Name: !Sub ${Environment}-mcq-public-subnet-1
+  PublicSubnet2Id:
+    Description: Public Subnet 2 ID (AZ-b)
+    Value: !Ref PublicSubnet2
+    Export:
+      Name: !Sub ${Environment}-mcq-public-subnet-2
+  PrivateSubnet1Id:
+    Description: Private Subnet 1 ID (AZ-a)
+    Value: !Ref PrivateSubnet1
+    Export:
+      Name: !Sub ${Environment}-mcq-private-subnet-1
+  PrivateSubnet2Id:
+    Description: Private Subnet 2 ID (AZ-b)
+    Value: !Ref PrivateSubnet2
+    Export:
+      Name: !Sub ${Environment}-mcq-private-subnet-2
+  NATInstanceId:
+    Description: NAT Instance ID
+    Value: !Ref NATInstance
